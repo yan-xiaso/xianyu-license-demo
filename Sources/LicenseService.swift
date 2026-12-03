@@ -164,10 +164,14 @@ enum LicenseService {
             throw LicenseError.badFormat
         }
 
+        // 65-byte 0x04||X||Y is the x9.63 representation, NOT CryptoKit's
+        // rawRepresentation (which is 64-byte X||Y in current SDKs).
         let publicKey: P256.Signing.PublicKey
-        do {
-            publicKey = try P256.Signing.PublicKey(rawRepresentation: LicensePublicKey.data)
-        } catch {
+        if let key = try? P256.Signing.PublicKey(x963Representation: LicensePublicKey.data) {
+            publicKey = key
+        } else if let key = try? P256.Signing.PublicKey(rawRepresentation: LicensePublicKey.data.dropFirst()) {
+            publicKey = key
+        } else {
             throw LicenseError.badPublicKey
         }
 
