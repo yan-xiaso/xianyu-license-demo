@@ -1,0 +1,208 @@
+import Foundation
+import UIKit
+import CryptoKit
+
+// Mirrors the server contract: POST /api/redeem -> compact offline license.
+
+enum LicenseError: LocalizedError {
+    case badFormat
+    case badSignature
+    case wrongApp
+    case wrongDevice
+    case expired
+    case http(Int)
+    case server(String, String?)
+
+    var errorDescription: String? {
+        switch self {
+        case .badFormat:        return "许可证格式错误"
+        case .badSignature:     return "许可证签名无效"
+        case .wrongApp:         return "许可证不属于这个 App"
+        case .wrongDevice:      return "许可证绑定的是其他设备"
+        case .expired:          return "许可证已过期"
+        case .http(let code):   return "服务器 HTTP \(code)"
+        case .server(let code, let msg):
+            return "服务器错误：\(code) \(msg ?? "")"
+        }
+    }
+}
+
+struct LicensePayload: Codable {
+    let v: Int
+    let lic_id: String
+    let app: String
+    let device: String
+    let features: [String]
+    let mode: String
+    let iat: Double
+    let exp: Double
+    let grace: Double
+    let key_id: String?
+
+    var isPermanent: Bool { exp == 0 }
+    var expiryDate: Date? { exp > 0 ? Date(timeIntervalSince1970: exp) : nil }
+}
+
+private struct RedeemResponse: Decodable {
+    let code: String
+    let reused: Bool?
+    let license: String
+    let lic_id: String?
+    let features: [String]?
+    let exp: Double?
+}
+
+private struct ServerErrorBody: Decodable {
+    let code: String
+    let message: String?
+}
+
+enum LicenseService {
+    static let appID = "com.joym.legendhero.xianyu"
+    static let keychainService = "com.example.licensedemo"
+
+    // Stable install id. Keychain survives normal app uninstall on iOS.
+    static var deviceID: String {
+        if let data = keychainLoad("device_id"),
+           let s = String(data: data, encoding: .utf8), !s.isEmpty {
+            return s
+        }
+        let s = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+        keychainSave(Data(s.utf8), account: "device_id")
+        return s
+    }
+
+    static func redeem(server: String, card: String) async throws -> (LicensePayload, Bool) {
+        var base = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !base.hasSuffix("/") { base += "/" }
+        guard let baseURL = URL(string: base) else {
+            throw LicenseError.server("BAD_URL", "服务器地址无效")
+        }
+        let url = baseURL.appendingPathComponent("api/redeem")
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "card": card.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+            "device_id": deviceID,
+            "version": "1.0.0",
+        ])
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw LicenseError.http(-1)
+        }
+        guard http.statusCode == 200 else {
+            if let e = try? JSONDecoder().decode(ServerErrorBody.self, from: data) {
+                throw LicenseError.server(e.code, e.message)
+            }
+            throw LicenseError.http(http.statusCode)
+        }
+
+        let out = try JSONDecoder().decode(RedeemResponse.self, from: data)
+        let payload = try verify(token: out.license)
+        keychainSave(Data(out.license.utf8), account: "offline_license")
+        return (payload, out.reused ?? false)
+    }
+
+    static func verify(token: String) throws -> LicensePayload {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let payloadData = Data(base64URLEncoded: String(parts[0])),
+              let signatureData = Data(base64URLEncoded: String(parts[1])) else {
+            throw LicenseError.badFormat
+        }
+
+        let publicKey: P256.Signing.PublicKey
+        do {
+            publicKey = try P256.Signing.PublicKey(rawRepresentation: LicensePublicKey.data)
+        } catch {
+            throw LicenseError.badSignature
+        }
+
+        let signature: P256.Signing.ECDSASignature
+        do {
+            signature = try P256.Signing.ECDSASignature(derRepresentation: signatureData)
+        } catch {
+            throw LicenseError.badSignature
+        }
+
+        guard publicKey.isValidSignature(signature, for: payloadData) else {
+            throw LicenseError.badSignature
+        }
+
+        let payload = try JSONDecoder().decode(LicensePayload.self, from: payloadData)
+        guard payload.v == 1, payload.app == appID else {
+            throw LicenseError.wrongApp
+        }
+        guard payload.device == "*" || payload.device == deviceID else {
+            throw LicenseError.wrongDevice
+        }
+        let now = Date().timeIntervalSince1970
+        if payload.exp > 0 && now > payload.exp + payload.grace {
+            throw LicenseError.expired
+        }
+        return payload
+    }
+
+    static func savedToken() -> String? {
+        guard let data = keychainLoad("offline_license") else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func clearSavedLicense() {
+        keychainDelete("offline_license")
+    }
+
+    // MARK: - Keychain
+
+    static func keychainSave(_ data: Data, account: String) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(base as CFDictionary)
+
+        var add = base
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    static func keychainLoad(_ account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else {
+            return nil
+        }
+        return result as? Data
+    }
+
+    static func keychainDelete(_ account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+extension Data {
+    init?(base64URLEncoded string: String) {
+        var s = string
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while s.count % 4 != 0 { s.append("=") }
+        self.init(base64Encoded: s)
+    }
+}
