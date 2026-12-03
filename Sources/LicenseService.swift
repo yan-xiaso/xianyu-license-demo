@@ -6,6 +6,8 @@ import CryptoKit
 
 enum LicenseError: LocalizedError {
     case badFormat
+    case badPublicKey
+    case badSignatureEncoding
     case badSignature
     case wrongApp
     case wrongDevice
@@ -15,12 +17,14 @@ enum LicenseError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .badFormat:        return "许可证格式错误"
-        case .badSignature:     return "许可证签名无效"
-        case .wrongApp:         return "许可证不属于这个 App"
-        case .wrongDevice:      return "许可证绑定的是其他设备"
-        case .expired:          return "许可证已过期"
-        case .http(let code):   return "服务器 HTTP \(code)"
+        case .badFormat:            return "许可证格式错误"
+        case .badPublicKey:         return "公钥解析失败（内置公钥格式错误）"
+        case .badSignatureEncoding: return "签名 DER/raw 解析失败"
+        case .badSignature:         return "签名校验失败（公钥不匹配或数据被篡改）"
+        case .wrongApp:             return "许可证不属于这个 App"
+        case .wrongDevice:          return "许可证绑定的是其他设备"
+        case .expired:              return "许可证已过期"
+        case .http(let code):       return "服务器 HTTP \(code)"
         case .server(let code, let msg):
             return "服务器错误：\(code) \(msg ?? "")"
         }
@@ -107,6 +111,51 @@ enum LicenseService {
         return (payload, out.reused ?? false)
     }
 
+    /// Minimal ASN.1 DER ECDSA signature -> raw r||s (32+32 bytes).
+    private static func derToRaw(_ der: Data) -> Data? {
+        var i = 0
+
+        func readByte() -> UInt8? {
+            guard i < der.count else { return nil }
+            defer { i += 1 }
+            return der[i]
+        }
+
+        func readLength() -> Int? {
+            guard let first = readByte() else { return nil }
+            if first & 0x80 == 0 { return Int(first) }
+            let n = Int(first & 0x7f)
+            guard n > 0, n <= 4 else { return nil }
+            var value = 0
+            for _ in 0..<n {
+                guard let b = readByte() else { return nil }
+                value = (value << 8) | Int(b)
+            }
+            return value
+        }
+
+        guard let seq = readByte(), seq == 0x30, readLength() != nil else { return nil }
+        guard let tagR = readByte(), tagR == 0x02,
+              let rlen = readLength(), i + rlen <= der.count else { return nil }
+        let r = der.subdata(in: i..<(i + rlen))
+        i += rlen
+
+        guard let tagS = readByte(), tagS == 0x02,
+              let slen = readLength(), i + slen <= der.count else { return nil }
+        let s = der.subdata(in: i..<(i + slen))
+
+        func pad(_ b: Data) -> Data {
+            var b = b
+            while b.count > 32 && b.first == 0 { b.removeFirst() }
+            if b.count < 32 { b = Data(repeating: 0, count: 32 - b.count) + b }
+            return b
+        }
+
+        let rr = pad(r), ss = pad(s)
+        guard rr.count == 32, ss.count == 32 else { return nil }
+        return rr + ss
+    }
+
     static func verify(token: String) throws -> LicensePayload {
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 2,
@@ -119,18 +168,29 @@ enum LicenseService {
         do {
             publicKey = try P256.Signing.PublicKey(rawRepresentation: LicensePublicKey.data)
         } catch {
-            throw LicenseError.badSignature
+            throw LicenseError.badPublicKey
         }
 
-        let signature: P256.Signing.ECDSASignature
-        do {
-            signature = try P256.Signing.ECDSASignature(derRepresentation: signatureData)
-        } catch {
-            throw LicenseError.badSignature
+        // Try DER first (server signs with dsaEncoding = "der").
+        var derParsed = false
+        var rawParsed = false
+        var valid = false
+
+        if let signature = try? P256.Signing.ECDSASignature(derRepresentation: signatureData) {
+            derParsed = true
+            valid = publicKey.isValidSignature(signature, for: payloadData)
         }
 
-        guard publicKey.isValidSignature(signature, for: payloadData) else {
-            throw LicenseError.badSignature
+        // Fallback: DER -> raw r||s, verify with rawRepresentation.
+        if !valid, let raw = derToRaw(signatureData),
+           let signature = try? P256.Signing.ECDSASignature(rawRepresentation: raw) {
+            rawParsed = true
+            valid = publicKey.isValidSignature(signature, for: payloadData)
+        }
+
+        guard valid else {
+            throw (derParsed || rawParsed) ? LicenseError.badSignature
+                                           : LicenseError.badSignatureEncoding
         }
 
         let payload = try JSONDecoder().decode(LicensePayload.self, from: payloadData)
